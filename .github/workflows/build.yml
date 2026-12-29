@@ -28,9 +28,15 @@ jobs:
         persist-credentials: false
     - name: DR.Meti changes
       run: |
+        cp drmeti_apply.py drmeti_icon.png /tmp/
+        git fetch --no-tags https://github.com/2dust/v2rayNG.git 57907cf354d9769200ed4717b4430d605abe0952
+        git checkout -f 57907cf354d9769200ed4717b4430d605abe0952
+        git submodule update --init --recursive
+        cp /tmp/drmeti_apply.py /tmp/drmeti_icon.png .
+        sed -i '/defaultConfig {/i\    ndkVersion = "30.0.16248370"' V2rayNG/app/build.gradle.kts
         python3 -m pip install --break-system-packages pillow
         python3 drmeti_apply.py
-
+        
     - name: Setup Android SDK
       uses: android-actions/setup-android@v4
       with:
