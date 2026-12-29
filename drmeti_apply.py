@@ -5,7 +5,8 @@ from PIL import Image, ImageDraw, ImageFilter
 APP = pathlib.Path("V2rayNG/app")
 MAIN = APP / "src/main"
 RES = MAIN / "res"
-UI = MAIN / "java/com/v2ray/ang/ui/mobile/main"
+DRAWER = next((MAIN / "java").rglob("MainDrawer.kt"))
+ACTIVITY = next(p for p in (MAIN / "java").rglob("MainActivity.kt") if "tv" not in p.parts)
 
 def edit(path, old, new, count=1):
     text = path.read_text(encoding="utf-8")
@@ -30,14 +31,14 @@ links = [("Channel", "ic_promotion_24dp", "drmeti_channel", "کانال تلگر
 extra = "".join(f'    <string name="{k}" translatable="false">{label}</string>\n' for _, _, k, label, _ in links)
 edit(RES / "values/strings.xml", "</resources>", extra + "</resources>")
 
-drawer = UI / "component/MainDrawer.kt"
+drawer = DRAWER
 edit(drawer, "@StringRes val labelRes: Int) {", "@StringRes val labelRes: Int, val url: String? = null) {")
 edit(drawer, "About(R.drawable.ic_about_24dp, R.string.title_about)\n",
      "About(R.drawable.ic_about_24dp, R.string.title_about),\n" +
      ",\n".join(f'    {n}(R.drawable.{i}, R.string.{k}, "{u}")' for n, i, k, _, u in links) + "\n")
 text = drawer.read_text(encoding="utf-8")
-text, n = re.subn(r"internal val drawerItems = primaryDrawerItems \+ listOf\(.*?\n\)",
-    "internal val drawerItems = primaryDrawerItems + listOf(\n" +
+text, n = re.subn(r"(?:internal|private) val drawerItems = primaryDrawerItems \+ listOf\(.*?\n\)",
+    "private val drawerItems = primaryDrawerItems + listOf(\n" +
     "".join(f"    MainDestination.{x},\n" for x in ["Channel", "Buy", "Support", "Tutorial"]) +
     "    MainDestination.About\n)", text, flags=re.S)
 if n != 1:
@@ -48,7 +49,7 @@ if n != 1:
     raise SystemExit("DRMETI: logo tint not found")
 drawer.write_text(text, encoding="utf-8")
 
-edit(UI / "MainActivity.kt", "            MainDestination.Promotion -> {\n",
+edit(ACTIVITY, "            MainDestination.Promotion -> {\n",
      "            MainDestination.Channel, MainDestination.Buy,\n"
      "            MainDestination.Support, MainDestination.Tutorial -> {\n"
      "                Utils.openUri(this, destination.url!!)\n"
