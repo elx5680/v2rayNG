@@ -83,3 +83,200 @@ edit(RES / "values/ic_launcher_background.xml", "#FFFFFF", "#0A1438")
 adaptive = RES / "mipmap-anydpi-v26/ic_launcher.xml"
 adaptive.write_text(re.sub(r"\s*<monochrome[^>]*/>", "", adaptive.read_text()))
 print("DRMETI: stage 1 applied")
+
+# ---------- stage 2: top bar, two-item menu, smart "+" dialog ----------
+PKG = DRAWER.parent  # .../ui/main
+
+edit(PKG / "MainContract.kt", "    data object ImportQRcode : MainAction\n",
+     "    data class DrmetiAdd(val text: String, val name: String) : MainAction\n"
+     "    data object ImportQRcode : MainAction\n")
+
+vm = PKG / "MainViewModel.kt"
+edit(vm, "            is MainAction.ImportBatchConfig -> importBatchConfig(action.configText)\n",
+     "            is MainAction.ImportBatchConfig -> importBatchConfig(action.configText)\n"
+     "            is MainAction.DrmetiAdd -> drmetiAdd(action.text.trim(), action.name.trim())\n")
+edit(vm, "    private fun importConfigViaSub(subId: String) {\n", '''    private fun drmetiAdd(text: String, name: String) {
+        if (!text.startsWith("https://", ignoreCase = true)) {
+            importBatchConfig(text)
+            return
+        }
+        launchLoading {
+            withContext(ioDispatcher) {
+                try {
+                    val manager = com.v2ray.ang.handler.MmkvManager
+                    val subs = manager.decodeSubscriptions()
+                    val old = subs.firstOrNull { it.subscription.url == text }
+                    var number = 1
+                    while (subs.any { it.subscription.remarks == "دکتر$number" }) number++
+                    val guid = old?.guid ?: java.util.UUID.randomUUID().toString().replace("-", "")
+                    val item = old?.subscription ?: com.v2ray.ang.dto.entities.SubscriptionItem(
+                        remarks = name.ifEmpty { "دکتر$number" },
+                        url = text,
+                        autoUpdate = true,
+                        updateInterval = 120
+                    )
+                    manager.encodeSubscription(guid, item)
+                    val result = dataSource.updateConfigViaSub(SubscriptionCache(guid, item))
+                    dataSource.syncSubscriptions()
+                    setupGroupTab(forceRefresh = true)
+                    if (result.successCount > 0) toast("اشتراک اضافه و به‌روز شد")
+                    else toast("اشتراک ذخیره شد ولی به‌روز نشد")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    LogUtil.e(AppConfig.TAG, "DR.Meti add failed", e)
+                    toastError(R.string.toast_failure)
+                }
+            }
+        }
+    }
+
+    private fun importConfigViaSub(subId: String) {
+''')
+
+top = PKG / "MainTopBar.kt"
+text = top.read_text(encoding="utf-8")
+new_add = '''Box(modifier = Modifier.wrapContentSize(Alignment.TopEnd)) {
+                IconButton(onClick = { showImportMenu = true }) {
+                    Icon(painterResource(R.drawable.ic_add_24dp), contentDescription = stringResource(R.string.acc_add))
+                }
+                if (showImportMenu) {
+                    DrmetiAddDialog(
+                        onDismiss = { showImportMenu = false },
+                        onAction = { action ->
+                            showImportMenu = false
+                            onAction(action)
+                        }
+                    )
+                }
+            }
+            '''
+text, n = re.subn(r"if \(!showSearch\) \{\s*IconButton\(onClick = \{ onSearchToggle\(true\) \}\).*?(?=Box\(modifier = Modifier\.wrapContentSize\(Alignment\.TopEnd\)\) \{\s*IconButton\(onClick = \{ showMenu)",
+                  lambda m: new_add, text, flags=re.S)
+if n != 1:
+    raise SystemExit("DRMETI: top bar not found")
+top.write_text(text, encoding="utf-8")
+
+menu = PKG / "MainImportMenu.kt"
+text = menu.read_text(encoding="utf-8")
+text, n = re.subn(r"fun MoreMenuContent\(onSelected: \(MainMoreMenuAction\) -> Unit\) = AppDropdownMenuItems\(.*?\n\)",
+    lambda m: '''fun MoreMenuContent(onSelected: (MainMoreMenuAction) -> Unit) = AppDropdownMenuItems(
+    items = listOf(MainMoreMenuAction.UpdateSubscriptions, MainMoreMenuAction.TestAllRealPing,
+        MainMoreMenuAction.SortByTestResults),
+    labelRes = {
+        when (it) {
+            MainMoreMenuAction.UpdateSubscriptions -> R.string.drmeti_update_link
+            MainMoreMenuAction.TestAllRealPing -> R.string.drmeti_show_ping
+            else -> R.string.drmeti_sort_ping
+        }
+    },
+    onSelected = onSelected
+)''', text, flags=re.S)
+if n != 1:
+    raise SystemExit("DRMETI: more menu not found")
+menu.write_text(text, encoding="utf-8")
+
+edit(RES / "values/strings.xml", "</resources>",
+     '    <string name="drmeti_update_link" translatable="false">به‌روزرسانی لینک</string>\n'
+     '    <string name="drmeti_show_ping" translatable="false">نمایش پینگ کانفیگ‌ها</string>\n'
+     '    <string name="drmeti_sort_ping" translatable="false">مرتب کردن به ترتیب پینگ</string>\n'
+     '</resources>')
+
+(PKG / "DrmetiAddDialog.kt").write_text('''package com.v2ray.ang.ui.main
+
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.view.WindowManager
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogWindowProvider
+
+private val CONFIG_LINE = Regex("^(vmess|vless|trojan|ss|socks|wireguard|hysteria2|hy2)://.+", RegexOption.IGNORE_CASE)
+
+@Composable
+fun DrmetiAddDialog(onDismiss: () -> Unit, onAction: (MainAction) -> Unit) {
+    var input by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf("") }
+    val context = LocalContext.current
+
+    val value = input.trim()
+    val lines = value.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    val isSub = lines.size == 1 && value.startsWith("https://", ignoreCase = true)
+    val isConfig = lines.isNotEmpty() && (value.startsWith("{") || lines.all { CONFIG_LINE.matches(it) })
+
+    Dialog(onDismissRequest = onDismiss) {
+        val view = LocalView.current
+        SideEffect {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            if (window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                window.attributes = window.attributes.apply { blurBehindRadius = 40 }
+            }
+        }
+        Surface(shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("اشتراک یا کانفیگ خود را وارد کنید")
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 4
+                )
+                Row {
+                    TextButton(onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        input = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                    }) { Text("چسباندن") }
+                    TextButton(onClick = { onAction(MainAction.ImportQRcode) }) { Text("اسکن QR") }
+                }
+                if (isSub) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("نام اشتراک خود را به دلخواه اضافه کنید") },
+                        singleLine = true
+                    )
+                }
+                if (value.isNotEmpty() && !isSub && !isConfig) {
+                    Text("لینک نامعتبر است", color = MaterialTheme.colorScheme.error)
+                }
+                Button(
+                    onClick = { onAction(MainAction.DrmetiAdd(value, name)) },
+                    enabled = isSub || isConfig,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15803D), contentColor = Color.White)
+                ) { Text("اضافه کردن") }
+            }
+        }
+    }
+}
+''', encoding="utf-8")
+print("DRMETI: stage 2 applied")
