@@ -26,10 +26,7 @@ jobs:
         submodules: 'recursive'
         fetch-depth: '0'
         persist-credentials: false
-    - name: DR.Meti changes
-      run: |
-        python3 -m pip install --break-system-packages pillow
-        python3 drmeti_apply.py
+    
 
     - name: Setup Android SDK
       uses: android-actions/setup-android@v4
