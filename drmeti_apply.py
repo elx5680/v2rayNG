@@ -438,3 +438,232 @@ private fun DrmetiButton(label: String, isRunning: Boolean, onClick: () -> Unit)
 }
 ''', encoding="utf-8")
 print("DRMETI: stage 2b applied")
+
+# ---------- stage 3: silent subscription updates (every 2 hours and on every entry) ----------
+edit(vm, "    private fun importConfigViaSub(subId: String) {\n", '''    private var drmetiLastRefresh = 0L
+
+    fun drmetiRefresh() {
+        val now = System.currentTimeMillis()
+        if (now - drmetiLastRefresh < 60_000L) return
+        drmetiLastRefresh = now
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                val manager = com.v2ray.ang.handler.MmkvManager
+                var changed = false
+                manager.decodeSubscriptions().forEach { sub ->
+                    val item = sub.subscription
+                    if (!item.enabled || item.url.isEmpty()) return@forEach
+                    if (!item.autoUpdate || item.updateInterval != 120L) {
+                        item.autoUpdate = true
+                        item.updateInterval = 120L
+                        manager.encodeSubscription(sub.guid, item)
+                        com.v2ray.ang.handler.SubscriptionUpdater.syncOne(subId = sub.guid)
+                    }
+                    val result = dataSource.updateConfigViaSub(sub)
+                    if (result.configCount > 0) changed = true
+                }
+                dataSource.syncSubscriptions()
+                if (changed) {
+                    setupGroupTab(forceRefresh = true)
+                    refreshSelectedGuid()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                LogUtil.e(AppConfig.TAG, "DR.Meti silent update failed", e)
+            }
+        }
+    }
+
+    private fun importConfigViaSub(subId: String) {
+''')
+edit(ACTIVITY, "    override fun onCreate(savedInstanceState: Bundle?) {\n",
+     "    override fun onResume() {\n"
+     "        super.onResume()\n"
+     "        mainViewModel.drmetiRefresh()\n"
+     "    }\n\n"
+     "    override fun onCreate(savedInstanceState: Bundle?) {\n")
+print("DRMETI: stage 3 applied")
+
+# ---------- stage 4: the "doctor" button ----------
+edit(PKG / "MainScreen.kt", "                MainBottomBar(\n",
+     "                DrmetiState.group = uiState.selectedGroupId\n                MainBottomBar(\n")
+bar = PKG / "MainBottomBar.kt"
+edit(bar, "    var running by mutableStateOf(false)\n",
+     "    var running by mutableStateOf(false)\n    var group = \"\"\n")
+edit(bar, "    SideEffect { DrmetiState.running = isRunning }\n",
+     "    SideEffect { DrmetiState.running = isRunning }\n"
+     "    val scope = rememberCoroutineScope()\n"
+     "    var step by remember { mutableStateOf(\"\") }\n"
+     "    var busy by remember { mutableStateOf(false) }\n")
+edit(bar, '''        DrmetiButton("بزار دکتر وصلت کنه", isRunning) {
+            Toast.makeText(context, "دکتر به‌زودی فعال می‌شود", Toast.LENGTH_SHORT).show()
+        }
+        DrmetiButton("خودم وصل میشوم", isRunning) { onAction(MainAction.ToggleService) }
+''', '''        DrmetiButton("بزار دکتر وصلت کنه", isRunning && !busy) {
+            if (busy) return@DrmetiButton
+            if (isRunning) {
+                step = ""
+                onAction(MainAction.ToggleService)
+            } else {
+                busy = true
+                scope.launch {
+                    try {
+                        step = runDoctor(context, onAction) { step = it }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        LogUtil.e(AppConfig.TAG, "DR.Meti doctor failed", e)
+                        step = "خطا رخ داد، دوباره امتحان کنید"
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Color(0xFFFF2D45))
+        if (step.isNotEmpty()) Text(step, style = MaterialTheme.typography.bodySmall)
+        DrmetiButton("خودم وصل میشوم", isRunning && !busy) {
+            if (!busy) {
+                step = ""
+                onAction(MainAction.ToggleService)
+            }
+        }
+''')
+imports = """import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import com.v2ray.ang.AppConfig
+import com.v2ray.ang.core.CoreConfigManager
+import com.v2ray.ang.core.CoreNativeManager
+import com.v2ray.ang.dto.entities.SubscriptionCache
+import com.v2ray.ang.handler.AngConfigManager
+import com.v2ray.ang.handler.MmkvManager
+import com.v2ray.ang.handler.SettingsManager
+import com.v2ray.ang.util.LogUtil
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+"""
+text = bar.read_text(encoding="utf-8").replace("import android.widget.Toast\n",
+    "import android.content.Context\nimport android.widget.Toast\n" + imports, 1)
+text += '''
+private fun toast(context: Context, message: String) =
+    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+
+private fun servers(group: String): List<String> =
+    if (group.isEmpty()) MmkvManager.decodeAllServerList() else MmkvManager.decodeServerList(group)
+
+/** Real delay of one config in ms, or -1 when it fails. Also saved so the list shows it. */
+private fun delayOf(context: Context, guid: String): Long {
+    val config = CoreConfigManager.getV2rayConfig4Speedtest(context, guid)
+    val result = if (config.status) {
+        CoreNativeManager.measureOutboundDelay(config.content, SettingsManager.getDelayTestUrl())
+    } else -1L
+    MmkvManager.encodeServerTestDelayMillis(guid, result)
+    return result
+}
+
+private suspend fun pingAll(context: Context, guids: List<String>): List<Pair<String, Long>> =
+    withContext(Dispatchers.IO) {
+        CoreNativeManager.initCoreEnv(context.applicationContext)
+        val limit = Semaphore(6)
+        coroutineScope {
+            guids.map { guid -> async { limit.withPermit { guid to delayOf(context, guid) } } }.awaitAll()
+        }
+    }
+
+private suspend fun updateSubs(group: String): Boolean = withContext(Dispatchers.IO) {
+    val subs = MmkvManager.decodeSubscriptions()
+        .filter { (group.isEmpty() || it.guid == group) && it.subscription.enabled && it.subscription.url.isNotEmpty() }
+    subs.map { AngConfigManager.updateConfigViaSub(SubscriptionCache(it.guid, it.subscription)).successCount > 0 }
+        .all { it }
+}
+
+private suspend fun waitRunning(expected: Boolean): Boolean {
+    repeat(60) {
+        if (DrmetiState.running == expected) return true
+        delay(500)
+    }
+    return false
+}
+
+private suspend fun runDoctor(context: Context, onAction: (MainAction) -> Unit, show: (String) -> Unit): String {
+    val group = DrmetiState.group
+
+    show("آپدیت لینک…")
+    var updated = false
+    var attempt = 0
+    while (!updated && attempt < 3) {
+        updated = updateSubs(group)
+        attempt++
+        if (!updated) delay(1500)
+    }
+    onAction(MainAction.RefreshGroups)
+
+    show("پینگ کانفیگ‌ها…")
+    var first = pingAll(context, servers(group))
+
+    if (!updated) {
+        // connect for a moment, update through the tunnel, disconnect
+        val helper = first.filter { it.second > 0 }.minByOrNull { it.second }
+        if (helper != null) {
+            show("آپدیت لینک…")
+            onAction(MainAction.SelectServer(helper.first))
+            delay(300)
+            onAction(MainAction.ToggleService)
+            if (waitRunning(true)) {
+                delay(2000)
+                updated = updateSubs(group)
+                onAction(MainAction.ToggleService)
+                waitRunning(false)
+            }
+        }
+        if (updated) {
+            onAction(MainAction.RefreshGroups)
+            show("پینگ کانفیگ‌ها…")
+            first = pingAll(context, servers(group))
+        } else {
+            toast(context, "لینک آپدیت نشد، بدون آپدیت پیش می‌رویم")
+        }
+    }
+
+    if (first.isEmpty()) return "هیچ کانفیگی وجود ندارد"
+    if (first.count { it.second <= 0 || it.second >= 600 } * 2 > first.size) {
+        toast(context, "اینترنت شما ضعیف است")
+    }
+    val alive = first.filter { it.second > 0 }.sortedBy { it.second }
+    if (alive.isEmpty()) return "هیچ کانفیگی جواب نداد"
+
+    show("در حال یافتن بهترین کانفیگ…")
+    val candidates = alive.filter { it.second < 250 }.ifEmpty { alive }.take(6)
+    val rounds = mutableMapOf<String, MutableList<Long>>()
+    repeat(4) {
+        pingAll(context, candidates.map { it.first }).forEach { (guid, ms) ->
+            rounds.getOrPut(guid) { mutableListOf() }.add(ms)
+        }
+    }
+    // a failed retest removes the config; lower average plus lower spread wins
+    val best = rounds.filterValues { list -> list.all { it > 0 } }
+        .minByOrNull { (_, list) -> list.average() + (list.max() - list.min()) }
+    val guid = best?.key ?: alive.first().first
+    val ms = best?.value?.average()?.toLong() ?: alive.first().second
+    MmkvManager.encodeServerTestDelayMillis(guid, ms)
+    val name = MmkvManager.decodeServerConfig(guid)?.remarks.orEmpty()
+
+    onAction(MainAction.RefreshGroups)
+    onAction(MainAction.SelectServer(guid))
+    delay(500)
+    onAction(MainAction.ToggleService)
+    return if (waitRunning(true)) "متصل به $name — پینگ: $ms" else "اتصال برقرار نشد"
+}
+'''
+bar.write_text(text, encoding="utf-8")
+print("DRMETI: stage 4 applied")
