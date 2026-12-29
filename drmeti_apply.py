@@ -280,3 +280,161 @@ fun DrmetiAddDialog(onDismiss: () -> Unit, onAction: (MainAction) -> Unit) {
 }
 ''', encoding="utf-8")
 print("DRMETI: stage 2 applied")
+
+# ---------- stage 2b: the look from the mockup ----------
+theme = next((MAIN / "java").rglob("compose/Theme.kt"))
+colors = {"primary": "4D8BFF", "onPrimary": "FFFFFF", "primaryContainer": "1E3F8F", "onPrimaryContainer": "FFFFFF",
+          "background": "030A1F", "onBackground": "FFFFFF", "surface": "030A1F", "onSurface": "FFFFFF",
+          "surfaceContainerLowest": "030A1F", "surfaceContainerLow": "0B1736", "surfaceContainer": "0C1A3D",
+          "surfaceContainerHigh": "0E1E47", "surfaceContainerHighest": "122659",
+          "surfaceVariant": "0E1E47", "onSurfaceVariant": "CFE0FF", "outline": "3B63B8", "outlineVariant": "2B4A8F"}
+text = theme.read_text(encoding="utf-8")
+start = text.index("private val DarkColor = darkColorScheme(")
+end = text.index("// Semantic Colors")
+block = text[start:end]
+for key, value in colors.items():
+    block, n = re.subn(rf"(\n    {key} = Color\()0xFF[0-9A-Fa-f]{{6}}\)", rf"\g<1>0xFF{value})", block)
+    if n != 1:
+        raise SystemExit(f"DRMETI: color {key} not found")
+text = text[:start] + block + text[end:]
+text, n = re.subn(r"fun resolveDarkTheme\(\): Boolean \{.*?\n\}", "fun resolveDarkTheme(): Boolean = true", text, flags=re.S)
+if n != 1:
+    raise SystemExit("DRMETI: theme mode not found")
+text, n = re.subn(r"dynamicColor && Build\.VERSION\.SDK_INT", "false && dynamicColor && Build.VERSION.SDK_INT", text)
+if n != 1:
+    raise SystemExit("DRMETI: dynamic color not found")
+theme.write_text(text, encoding="utf-8")
+
+pager = PKG / "MainServerPager.kt"
+edit(pager, "        ItemDivider()\n    }\n}\n\n@Composable\nprivate fun ServerListItem(",
+     "    }\n}\n\n@Composable\nprivate fun ServerListItem(")
+edit(pager, '''    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min)
+            .semantics {''', '''    val connected = isSelected && DrmetiState.running
+    val cardShape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(cardShape)
+            .background(if (connected) Color(0xFF0B2B2A) else Color(0xFF0C1A3D))
+            .border(
+                if (isSelected) 2.dp else 1.dp,
+                if (connected) Color(0xFF22C55E) else if (isSelected) Color(0xFF4D8BFF) else Color(0xFF2B4A8F),
+                cardShape
+            )
+            .height(IntrinsicSize.Min)
+            .semantics {''')
+edit(pager, "Text(row.remarks, Modifier.weight(1f),",
+     'Text(if (connected) "✅ " + row.remarks else row.remarks, Modifier.weight(1f),')
+text = pager.read_text(encoding="utf-8")
+for imp in ["androidx.compose.foundation.border", "androidx.compose.ui.graphics.Color"]:
+    if f"import {imp}\n" not in text:
+        text = text.replace("import androidx.compose.foundation.background\n",
+                            f"import androidx.compose.foundation.background\nimport {imp}\n", 1)
+pager.write_text(text, encoding="utf-8")
+
+(PKG / "MainBottomBar.kt").write_text('''package com.v2ray.ang.ui.main
+
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
+import com.v2ray.ang.R
+
+object DrmetiState {
+    var running by mutableStateOf(false)
+}
+
+@Composable
+fun MainBottomBar(
+    displayText: String,
+    isRunning: Boolean,
+    isDarkTheme: Boolean,
+    onAction: (MainAction) -> Unit
+) {
+    val context = LocalContext.current
+    SideEffect { DrmetiState.running = isRunning }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.navigationBars)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        DrmetiButton("بزار دکتر وصلت کنه", isRunning) {
+            Toast.makeText(context, "دکتر به‌زودی فعال می‌شود", Toast.LENGTH_SHORT).show()
+        }
+        DrmetiButton("خودم وصل میشوم", isRunning) { onAction(MainAction.ToggleService) }
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onAction(MainAction.TestCurrentServer) },
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, if (isRunning) Color(0xFF22C55E) else Color(0xFFA9486E))
+        ) {
+            Text(displayText, Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+        }
+    }
+}
+
+@Composable
+private fun DrmetiButton(label: String, isRunning: Boolean, onClick: () -> Unit) {
+    val accent = if (isRunning) Color(0xFF22C55E) else Color(0xFFFF2D45)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(22.dp),
+        color = if (isRunning) Color(0xFF06231A) else Color(0xFF2A0814),
+        contentColor = Color.White,
+        border = BorderStroke(2.dp, accent)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Icon(
+                painterResource(if (isRunning) R.drawable.ic_stop_24dp else R.drawable.ic_play_24dp),
+                contentDescription = null,
+                modifier = Modifier.size(32.dp),
+                tint = accent
+            )
+        }
+    }
+}
+''', encoding="utf-8")
+print("DRMETI: stage 2b applied")
