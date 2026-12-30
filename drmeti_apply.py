@@ -667,3 +667,205 @@ private suspend fun runDoctor(context: Context, onAction: (MainAction) -> Unit, 
 '''
 bar.write_text(text, encoding="utf-8")
 print("DRMETI: stage 4 applied")
+
+# ---------- stage 5: smart server switching (in the VPN process) + subscription warning ----------
+CORE = next((MAIN / "java").rglob("CoreServiceManager.kt"))
+edit(CORE, "    private fun reloadCore(): Boolean {", "    internal fun reloadCore(): Boolean {")
+edit(CORE, "        NotificationManager.startSpeedNotification()\n        LogUtil.i(AppConfig.TAG, \"StartCore-Manager: Core started successfully\")\n",
+     "        NotificationManager.startSpeedNotification()\n"
+     "        DrmetiWatch.start(service) {\n"
+     "            if (isRunning() && !isReloading) runCatching { coreController.measureDelay(SettingsManager.getDelayTestUrl()) }.getOrDefault(-1L)\n"
+     "            else 0L\n"
+     "        }\n"
+     "        LogUtil.i(AppConfig.TAG, \"StartCore-Manager: Core started successfully\")\n")
+edit(CORE, "        connectionTestScope.coroutineContext.cancelChildren()\n        val service = getService() ?: return false\n",
+     "        DrmetiWatch.stop()\n"
+     "        connectionTestScope.coroutineContext.cancelChildren()\n        val service = getService() ?: return false\n")
+
+(CORE.parent / "DrmetiWatch.kt").write_text('''package com.v2ray.ang.core
+
+import android.app.Service
+import android.net.TrafficStats
+import android.os.Process
+import android.widget.Toast
+import com.v2ray.ang.AppConfig
+import com.v2ray.ang.handler.MmkvManager
+import com.v2ray.ang.handler.SettingsManager
+import com.v2ray.ang.handler.SpeedtestManager
+import com.v2ray.ang.util.LogUtil
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Switches away from a dead server while the doctor mode is connected. */
+object DrmetiWatch {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var job: Job? = null
+
+    @Synchronized
+    fun start(service: Service, measure: () -> Long) {
+        // a reload caused by a switch must not restart the loop
+        if (job?.isActive == true) return
+        job = scope.launch {
+            var failures = 0
+            var lastRx = TrafficStats.getUidRxBytes(Process.myUid())
+            while (isActive) {
+                delay(if (failures == 0) 45_000L else 10_000L)
+                try {
+                    val rx = TrafficStats.getUidRxBytes(Process.myUid())
+                    val received = rx - lastRx
+                    lastRx = rx
+                    if (!MmkvManager.decodeSettingsBool("drmeti_auto_switch") ||
+                        !MmkvManager.decodeSettingsBool("drmeti_doctor_mode") ||
+                        received > 50_000L  // data is arriving, the connection is fine
+                    ) {
+                        failures = 0
+                        continue
+                    }
+                    if (measure() >= 0) {
+                        failures = 0
+                        continue
+                    }
+                    if (++failures < 3) continue
+                    failures = 0
+
+                    if (SpeedtestManager.socketConnectTime("www.aparat.com", 443, 4000) < 0) {
+                        notify(service, "اینترنت شما مشکل دارد")
+                        continue
+                    }
+                    val current = MmkvManager.getSelectServer()
+                    var best: String? = null
+                    var bestMs = Long.MAX_VALUE
+                    MmkvManager.decodeSettingsString("drmeti_candidates").orEmpty()
+                        .split(",").filter { it.isNotEmpty() && it != current }
+                        .forEach { guid ->
+                            val config = CoreConfigManager.getV2rayConfig4Speedtest(service, guid)
+                            if (config.status) {
+                                val ms = CoreNativeManager.measureOutboundDelay(config.content, SettingsManager.getDelayTestUrl())
+                                if (ms in 1 until bestMs) {
+                                    best = guid
+                                    bestMs = ms
+                                }
+                            }
+                        }
+                    ensureActive()
+                    val target = best
+                    if (target == null) {
+                        notify(service, "سرور دیگری جواب نداد")
+                    } else {
+                        MmkvManager.setSelectServer(target)
+                        CoreServiceManager.reloadCore()
+                        notify(service, "سرور عوض شد")
+                    }
+                    delay(180_000L)
+                    lastRx = TrafficStats.getUidRxBytes(Process.myUid())
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    LogUtil.e(AppConfig.TAG, "DR.Meti watch failed", e)
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        job?.cancel()
+        job = null
+    }
+
+    private suspend fun notify(service: Service, message: String) = withContext(Dispatchers.Main) {
+        Toast.makeText(service, message, Toast.LENGTH_LONG).show()
+    }
+}
+''', encoding="utf-8")
+
+# follow a server change made in the background
+edit(vm, "    fun drmetiRefresh() {\n", "    fun drmetiRefresh() {\n        refreshSelectedGuid()\n")
+
+edit(bar, "    val context = LocalContext.current\n", '''    val context = LocalContext.current
+    var autoSwitch by remember { mutableStateOf(MmkvManager.decodeSettingsBool("drmeti_auto_switch")) }
+    var warning by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        delay(8000)
+        val text = subscriptionWarning()
+        if (text.isNotEmpty()) {
+            warning = text
+            delay(6000)
+            warning = ""
+        }
+    }
+''')
+edit(bar, '        DrmetiButton("بزار دکتر وصلت کنه", isRunning && !busy) {\n', '''        if (warning.isNotEmpty()) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.End)
+                    .clickable { Utils.openUri(context, "https://t.me/drmetii") },
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFF3B2A06),
+                contentColor = Color(0xFFFFD97A)
+            ) {
+                Text(warning, Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        DrmetiButton("بزار دکتر وصلت کنه", isRunning && !busy) {
+''')
+# manual connection leaves doctor mode
+edit(bar, '''            if (!busy) {
+                step = ""
+''', '''            if (!busy) {
+                step = ""
+                MmkvManager.encodeSettings("drmeti_doctor_mode", false)
+''')
+edit(bar, '        Surface(\n            modifier = Modifier\n                .fillMaxWidth()\n                .clickable { onAction(MainAction.TestCurrentServer) },', '''        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("تعویض خودکار سرور ضعیف", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            Switch(
+                checked = autoSwitch,
+                onCheckedChange = {
+                    autoSwitch = it
+                    MmkvManager.encodeSettings("drmeti_auto_switch", it)
+                }
+            )
+        }
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onAction(MainAction.TestCurrentServer) },''')
+edit(bar, '    val group = DrmetiState.group\n',
+     '    val group = DrmetiState.group\n    MmkvManager.encodeSettings("drmeti_doctor_mode", false)\n')
+edit(bar, '    onAction(MainAction.ToggleService)\n    return if (waitRunning(true))', '''    val backups = rounds.filterValues { list -> list.all { it > 0 } }.keys
+    MmkvManager.encodeSettings("drmeti_candidates", backups.joinToString(","))
+    MmkvManager.encodeSettings("drmeti_doctor_mode", true)
+    onAction(MainAction.ToggleService)
+    return if (waitRunning(true))''')
+text = bar.read_text(encoding="utf-8")
+text = text.replace("import androidx.compose.material3.LinearProgressIndicator\n",
+    "import androidx.compose.material3.LinearProgressIndicator\nimport androidx.compose.material3.Switch\n"
+    "import androidx.compose.runtime.LaunchedEffect\nimport com.v2ray.ang.util.Utils\n", 1)
+text += '''
+/** At most once a day: 10% of traffic or 3 days left on a subscription. */
+private fun subscriptionWarning(): String {
+    val now = System.currentTimeMillis() / 1000
+    val today = (now / 86400).toString()
+    if (MmkvManager.decodeSettingsString("drmeti_warn_day") == today) return ""
+    for (sub in MmkvManager.decodeSubscriptions()) {
+        val info = sub.subscription.usageInfo ?: continue
+        val lowData = info.total > 0 && info.total - info.upload - info.download <= info.total / 10
+        val lowTime = info.expire > 0 && info.expire - now <= 3 * 86400
+        if (lowData || lowTime) {
+            MmkvManager.encodeSettings("drmeti_warn_day", today)
+            val what = if (lowData) "حجم" else "زمان"
+            return "⚠ $what «${sub.subscription.remarks}» رو به پایان است"
+        }
+    }
+    return ""
+}
+'''
+bar.write_text(text, encoding="utf-8")
+print("DRMETI: stage 5 applied")
