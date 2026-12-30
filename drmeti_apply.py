@@ -928,3 +928,21 @@ private suspend fun newVersionLink(): String = withContext(Dispatchers.IO) {
 '''.replace("__URL__", VERSION_URL).replace("__VERSION__", str(DRMETI_VERSION))
 bar.write_text(text, encoding="utf-8")
 print("DRMETI: stage 6 applied")
+
+# ---------- open t.me links straight in Telegram (browser only as fallback) ----------
+utils = next((MAIN / "java").rglob("Utils.kt"))
+edit(utils, "            val uri = uriString.toUri()\n            context.startActivity(Intent(Intent.ACTION_VIEW, uri))\n",
+     '''            val uri = uriString.toUri()
+            val path = uri.pathSegments
+            if (uri.host == "t.me" && path.isNotEmpty()) {
+                val post = path.getOrNull(1)?.let { "&post=$it" }.orEmpty()
+                try {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, "tg://resolve?domain=${path[0]}$post".toUri()))
+                    return
+                } catch (e: android.content.ActivityNotFoundException) {
+                    LogUtil.w(AppConfig.TAG, "No Telegram app, using the browser")
+                }
+            }
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+''')
+print("DRMETI: telegram links applied")
