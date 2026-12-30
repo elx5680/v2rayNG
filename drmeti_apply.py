@@ -871,3 +871,60 @@ private fun subscriptionWarning(): String {
 '''
 bar.write_text(text, encoding="utf-8")
 print("DRMETI: stage 5 applied")
+
+# ---------- stage 6: "a new version is ready" notice ----------
+DRMETI_VERSION = 1   # raise by 1 before building every new release
+VERSION_URL = "https://raw.githubusercontent.com/elx5680/v2rayNG/drmeti/drmeti_version.json"
+
+edit(bar, "    LaunchedEffect(Unit) {\n", '''    var updateLink by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        while (updateLink.isEmpty()) {
+            delay(5000)
+            updateLink = newVersionLink()
+            if (updateLink.isEmpty()) delay(600_000)
+        }
+    }
+    LaunchedEffect(Unit) {
+''')
+edit(bar, "        if (warning.isNotEmpty()) {\n", '''        if (updateLink.isNotEmpty()) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.End)
+                    .clickable { Utils.openUri(context, updateLink) },
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFF0E2A5C),
+                contentColor = Color(0xFFCFE0FF)
+            ) {
+                Text("⬆ نسخه‌ی جدید آماده است", Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        if (warning.isNotEmpty()) {
+''')
+text = bar.read_text(encoding="utf-8")
+text += '''
+/** Returns the download link when the published version is newer than this build, else "". */
+private suspend fun newVersionLink(): String = withContext(Dispatchers.IO) {
+    fun read(proxy: java.net.Proxy): String? = runCatching {
+        val connection = java.net.URL("__URL__").openConnection(proxy) as java.net.HttpURLConnection
+        connection.connectTimeout = 5000
+        connection.readTimeout = 5000
+        try {
+            connection.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrNull()
+
+    val body = read(java.net.Proxy.NO_PROXY)
+        ?: if (DrmetiState.running) read(java.net.Proxy(java.net.Proxy.Type.HTTP,
+            java.net.InetSocketAddress("127.0.0.1", SettingsManager.getHttpPort()))) else null
+    runCatching {
+        val json = org.json.JSONObject(body!!)
+        if (json.getInt("version") > __VERSION__) {
+            json.getString("link").takeIf { it.startsWith("https://t.me/") }.orEmpty()
+        } else ""
+    }.getOrDefault("")
+}
+'''.replace("__URL__", VERSION_URL).replace("__VERSION__", str(DRMETI_VERSION))
+bar.write_text(text, encoding="utf-8")
+print("DRMETI: stage 6 applied")
