@@ -793,12 +793,14 @@ edit(bar, "    val context = LocalContext.current\n", '''    val context = Local
     var autoSwitch by remember { mutableStateOf(MmkvManager.decodeSettingsBool("drmeti_auto_switch")) }
     var warning by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
-        delay(8000)
-        val text = subscriptionWarning()
-        if (text.isNotEmpty()) {
-            warning = text
-            delay(6000)
-            warning = ""
+        while (true) {
+            delay(8000)
+            val text = subscriptionWarning()
+            if (text.isNotEmpty()) {
+                warning = text
+                delay(8000)
+                warning = ""
+            }
         }
     }
 ''')
